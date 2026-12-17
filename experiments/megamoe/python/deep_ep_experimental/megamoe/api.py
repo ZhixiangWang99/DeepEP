@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 def _extension():
     core = require_native("MegaMoE")
     if not hasattr(core, "create_megamoe_runtime"):
-        raise RuntimeError("Install a wheel with the MegaMoE inference or BF16 component enabled")
+        raise RuntimeError("Install a wheel built with DEEPEP_BUILD_MEGAMOE=ON")
     try:
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
@@ -42,6 +42,32 @@ def _extension():
     if getattr(extension, "api_protocol", None) != 15:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     return extension
+
+
+def build_mode() -> str:
+    """Return the installed MegaMoE build mode (full, train, w8a8_train or bf16_train)."""
+    # Wheels predating selective builds always shipped all three capabilities.
+    return getattr(_extension(), "build_mode", "full")
+
+
+def _check_build_mode(bf16_training: bool, w8a8_training: bool) -> None:
+    mode = build_mode()
+    if mode == "full":
+        return
+    if bf16_training:
+        if mode in ("train", "bf16_train"):
+            return
+        feature = "BF16 training"
+    elif w8a8_training:
+        if mode in ("train", "w8a8_train"):
+            return
+        feature = "W8A8 training"
+    else:
+        feature = "inference (need_grad=False)"
+    raise RuntimeError(
+        f"MegaMoE wheel built with DEEPEP_MEGAMOE_BUILD_MODE={mode} does not include {feature}. "
+        "Install a compatible wheel or rebuild with DEEPEP_MEGAMOE_BUILD_MODE=full."
+    )
 
 
 class _MegaRuntime(Runtime):
@@ -234,8 +260,6 @@ class SymmBuffer:
             if activation == "situ":
                 if not (w8a8_training and flexbal and num_shared_experts == 0):
                     raise ValueError("SiTU (4,25) is available only for routed-only W8A8 FlexBal training")
-                if getattr(_extension(), "_k3_situ_w8a8", None) != 1:
-                    raise ValueError("Missing native K3 SiTU extension")
             elif activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8", "bf16xbf16"}:
                 raise ValueError("Only SwiGLU with fp8xfp4, fp8xfp8 or bf16xbf16 is supported")
             if bf16 and num_shared_experts > 1:
@@ -310,6 +334,10 @@ class SymmBuffer:
                 raise TypeError("need_grad, debug_collectives and save_dispatched_x must be bool")
             if gmm1_save_type not in {"bf16", "none", "mxfp8"}:
                 raise ValueError("gmm1_save_type must be bf16, none or mxfp8")
+            # Select by buffer contract, including training calls made inside torch.no_grad().
+            _check_build_mode(bf16_training, w8a8_training)
+            if activation == "situ" and getattr(_extension(), "_k3_situ_w8a8", None) != 1:
+                raise ValueError("Missing native K3 SiTU extension")
             if bf16:
                 if max_recv_tokens is None and not need_grad:
                     max_recv_tokens = _extension()._inference_max_recv_tokens(
@@ -748,6 +776,7 @@ class SymmBuffer:
                 raise RuntimeError("Compute replay requires a quantized plan and a priming forward")
             if self._stream_is_capturing():
                 raise RuntimeError("Compute replay cannot be enabled during graph capture")
+            _check_build_mode(bf16_training=False, w8a8_training=False)
             self._plan.enable_compute_replay()
 
     def disable_compute_replay(self):
@@ -756,6 +785,7 @@ class SymmBuffer:
             self._runtime.ensure_alive()
             if self.mma_type == "bf16xbf16" or self._plan is None:
                 raise RuntimeError("Compute replay requires a prepared quantized plan")
+            _check_build_mode(bf16_training=False, w8a8_training=False)
             self._plan.disable_compute_replay()
 
     @property
