@@ -786,15 +786,26 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::CopyDispatchedGradRows(
     LocalTensor<int32_t> indices{TPosition::VECIN, BW_STAGE_BASE_BYTES + ringBytes, Bf16Route::kIndexBatch};
 #ifdef DEEPEP_MEGAMOE_UDMA
     if (source != rankId_ && (params_.tilingData->udmaStages & stage)) {
+        // The remote path borrows the two MTE slots only after any prior local transfer has drained.
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+        static_assert(BW_STAGE_BASE_BYTES + 8U * 64U + Bf16Route::kIndexBatch * sizeof(int32_t) <=
+                      MegaMoeBF16BackwardCatlassImpl::ArchTag::UB_SIZE);
+        LocalTensor<uint8_t> scratch{TPosition::VECIN, BW_STAGE_BASE_BYTES, 8 * 64};
+        LocalTensor<int32_t> routeBatch{TPosition::VECIN, BW_STAGE_BASE_BYTES + 8 * 64, Bf16Route::kIndexBatch};
         auto* target = reinterpret_cast<GM_ADDR>(const_cast<__gm__ QuantOutType*>(dst.GetPhyAddr()));
         auto* src = peer.ptrBase + peer.payloadOffset;
         const auto qp = TrainingUdmaQueueForOwner(blockIdx_, rankId_, worldSize_,
                                                   params_.tilingData->dispatchRanksPerNode, blockNum_);
         const uint32_t rowBytes = k_ * sizeof(QuantOutType);
-        Bf16Route::ForEachSourceBatch(routeIds, indices, rows, [&](uint32_t first, uint32_t count) __aicore__ {
-            MegaMoeUrma::GetForwardRows(target + uint64_t(first) * rowBytes, src, count, rowBytes, source, qp,
-                                       [&](uint32_t j) __aicore__ { return uint32_t(indices.GetValue(j)) / topK_; });
+        Bf16Route::ForEachSourceBatch(routeIds, routeBatch, rows, [&](uint32_t first, uint32_t count) __aicore__ {
+            MegaMoeUrma::GetIndexedRows<8>(
+                target + uint64_t(first) * rowBytes, src, count, rowBytes, source, qp,
+                reinterpret_cast<__ubuf__ uint8_t*>(scratch.GetPhyAddr()), EVENT_ID3,
+                [&](uint32_t row) __aicore__ -> uint32_t { return uint32_t(routeBatch.GetValue(row)) / topK_; });
         });
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
         return;
     }
 #endif
