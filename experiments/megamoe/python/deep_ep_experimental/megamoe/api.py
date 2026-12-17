@@ -231,7 +231,12 @@ class SymmBuffer:
             if hidden % (256 if bf16 else 64) or intermediate_hidden % (256 if bf16 else 128):
                 divisors = (256, 256) if bf16 else (64, 128)
                 raise ValueError(f"hidden must be divisible by {divisors[0]}; intermediate_hidden by {divisors[1]}")
-            if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8", "bf16xbf16"}:
+            if activation == "situ":
+                if not (w8a8_training and flexbal and num_shared_experts == 0):
+                    raise ValueError("SiTU (4,25) is available only for routed-only W8A8 FlexBal training")
+                if getattr(_extension(), "_k3_situ_w8a8", None) != 1:
+                    raise ValueError("Missing native K3 SiTU extension")
+            elif activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8", "bf16xbf16"}:
                 raise ValueError("Only SwiGLU with fp8xfp4, fp8xfp8 or bf16xbf16 is supported")
             if bf16 and num_shared_experts > 1:
                 raise ValueError("BF16 supports one local shared expert")
@@ -426,6 +431,7 @@ class SymmBuffer:
         # Bound per forward so interleaved microbatches keep their own shared backward provider.
         self.shared_backward = None
         self.shared_forward = None
+        self._k3_situ = activation == "situ"
         self.flexbal = flexbal
         if flexbal:
             self._shared_weight_quant = shared_weight_quant
@@ -1526,7 +1532,10 @@ def fp8_fp4_mega_moe(
     support both layouts as well. Each dW follows its own master slot.
     Inference scales stay in [E,N,ceil(K/64),2] order for both layouts.
     """
-    if recipe != (1, 1, 32) or activation != "swiglu" or fast_math is not True:
+    if getattr(sym_buffer, "_k3_situ", False):
+        if activation != "situ" or activation_clamp is not None or recipe != (1, 1, 32) or fast_math is not True:
+            raise ValueError("K3 requires matching unclipped SiTU (4,25)")
+    elif recipe != (1, 1, 32) or activation != "swiglu" or fast_math is not True:
         raise NotImplementedError("Beta supports recipe=(1,1,32), SwiGLU and default math")
     if not isinstance(sym_buffer, SymmBuffer):
         raise TypeError("sym_buffer must be this installation's MegaMoE SymmBuffer")
