@@ -924,6 +924,16 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t
         auto* dst = waveX + uint64_t(localRow) * k_ * sizeof(bfloat16_t);
         auto* src = GetRankWinAddrWithOffset(bf16WinRankAddr, rankId_, params_.peermemInfo.payloadOffset);
         const auto qp = ForwardQueue();
+        // The same scalar writer submits p and X to the same (source,qp).
+        // Consume the existing X completion before saving X or publishing ready.
+        // Limit the combined burst to the old 64-request X bound.
+        const bool paired = waveWeights_ && rows && rows < Bf16Route::kIndexBatch &&
+                            K3Bf16Transport(*params_.tilingData);
+        if (paired) {
+            auto* weights = params_.peermemInfo.ptrRoutedTopkWeights + uint64_t(sourceRow) * sizeof(TopkWeightT);
+            aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(waveWeights_ + packedRow * sizeof(TopkWeightT), weights,
+                                                       nullptr, rows * sizeof(TopkWeightT), source, qp);
+        }
         Bf16Route::ForEachSourceBatch(routeIds, indices, rows, [&](uint32_t first, uint32_t count) __aicore__ {
             const uint32_t rowBytes = k_ * sizeof(bfloat16_t);
             MegaMoeUrma::GetForwardRows(dst + uint64_t(first) * rowBytes, src, count, rowBytes, source, qp,
@@ -934,7 +944,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t
                                         dst, uint64_t(rows) * k_ * sizeof(bfloat16_t), 0, 1,
                                         x0.template ReinterpretCast<uint8_t>());
         }
-        if (waveWeights_) {
+        if (waveWeights_ && !paired) {
             auto* weights = params_.peermemInfo.ptrRoutedTopkWeights + uint64_t(sourceRow) * sizeof(TopkWeightT);
             aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(waveWeights_ + packedRow * sizeof(TopkWeightT), weights,
                                                        nullptr, rows * sizeof(TopkWeightT), source, qp);
@@ -1016,7 +1026,14 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::DispatchWave(const WaveR
     // then project each owned interval onto expert/source intersections.
     // A Wave is bounded by its group budget; packed addresses span all Waves.
     const uint32_t rows = static_cast<uint32_t>(range.end.packed - range.begin.packed);
-    const auto owned = GetRotatedBalancedTokenRange(rows, blockIdx_, blockNum_, range.begin.packed);
+    uint32_t owner = blockIdx_;
+#ifdef DEEPEP_MEGAMOE_UDMA
+    if ((params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) &&
+        K3Bf16Transport(*params_.tilingData)) {
+        owner = K3Bf16Band(blockIdx_, range.begin.wave, blockNum_, worldSize_, rows);
+    }
+#endif
+    const auto owned = GetRotatedBalancedTokenRange(rows, owner, blockNum_, range.begin.packed);
     const uint64_t ownBegin = range.begin.packed + owned.start;
     const uint64_t ownEnd = ownBegin + owned.count;
     auto cursor = range.begin;
